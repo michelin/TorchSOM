@@ -395,6 +395,16 @@ class SOM(BaseSOM):
             device=self.device,
         )
         self.weights.data = new_weights
+        self._search_strategy.rebuild_index(self.weights)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        """Load the prototypes as :class:`torch.nn.Module` does, then rebuild the BMU search index.
+
+        Hooked here rather than in ``load_state_dict`` so the index is also rebuilt when the SOM is loaded as a
+        submodule, and when ``load_state_dict`` raises after the prototypes were copied (e.g. unexpected keys).
+        """
+        super()._load_from_state_dict(*args, **kwargs)
+        self._search_strategy.rebuild_index(self.weights)
 
     def fit(
         self,
