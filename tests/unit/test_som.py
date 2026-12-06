@@ -9,6 +9,7 @@ import torch
 from torchsom.core.som import SOM
 from torchsom.utils.decay import DECAY_FUNCTIONS
 from torchsom.utils.distances import DISTANCE_FUNCTIONS
+from torchsom.utils.search import FAISS_AVAILABLE, TorchBruteForceSearch
 
 pytestmark = [
     pytest.mark.unit,
@@ -440,6 +441,84 @@ class TestBMUIdentification:
         # Should work regardless of device mismatch (method should handle it)
         bmu = som_small.identify_bmus(sample)
         assert bmu.shape == (2,)
+
+
+class _RecordingSearch(TorchBruteForceSearch):
+    """Brute-force search that records the prototypes passed to ``rebuild_index``."""
+
+    def __init__(self) -> None:
+        """Initialize with the Euclidean distance and an empty record."""
+        super().__init__(DISTANCE_FUNCTIONS["euclidean"])
+        self.rebuilt_with: list[torch.Tensor] = []
+
+    def rebuild_index(self, weights: torch.Tensor) -> None:
+        """Record a copy of the prototypes the index is rebuilt from."""
+        self.rebuilt_with.append(weights.detach().clone())
+
+
+class TestSearchIndexRefresh:
+    """The search index must follow prototypes replaced outside of training."""
+
+    @staticmethod
+    def _som(search_backend: str = "torch") -> SOM:
+        return SOM(
+            x=16,
+            y=16,
+            num_features=3,
+            device="cpu",
+            search_backend=search_backend,
+            random_seed=0,
+        )
+
+    @staticmethod
+    def _prototypes(seed: int) -> dict[str, torch.Tensor]:
+        generator = torch.Generator().manual_seed(seed)
+        return {"weights": torch.randn(16, 16, 3, generator=generator)}
+
+    def test_initialize_weights_rebuilds_index(self) -> None:
+        """initialize_weights should rebuild the index from the new prototypes."""
+        som = self._som()
+        som._search_strategy = _RecordingSearch()
+        som.initialize_weights(torch.randn(100, 3), mode="random")
+        assert torch.equal(som._search_strategy.rebuilt_with[-1], som.weights)
+
+    @pytest.mark.parametrize("how", ["direct", "submodule", "strict_error"])
+    def test_load_state_dict_rebuilds_index(self, how: str) -> None:
+        """Loading prototypes should rebuild the index, also as a submodule and when loading raises late."""
+        som = self._som()
+        som._search_strategy = _RecordingSearch()
+        state = self._prototypes(seed=1)
+        if how == "direct":
+            som.load_state_dict(state)
+        elif how == "submodule":
+            torch.nn.ModuleDict({"som": som}).load_state_dict(
+                {"som.weights": state["weights"]}
+            )
+        else:
+            # torch copies the prototypes first, then raises for the unexpected key
+            with pytest.raises(RuntimeError):
+                som.load_state_dict({**state, "unexpected": torch.zeros(1)})
+        assert torch.equal(som.weights, state["weights"])
+        assert torch.equal(som._search_strategy.rebuilt_with[-1], state["weights"])
+
+    @pytest.mark.skipif(not FAISS_AVAILABLE, reason="faiss not installed")
+    @pytest.mark.parametrize("how", ["initialize_weights", "load_state_dict"])
+    def test_faiss_bmus_follow_new_prototypes(self, how: str) -> None:
+        """With FAISS, BMUs found after replacing the prototypes should be the nearest new prototypes."""
+        data = torch.randn(200, 3, generator=torch.Generator().manual_seed(2))
+        som = self._som(search_backend="faiss")
+        som.identify_bmus(data)  # builds the index on the initial prototypes
+        if how == "initialize_weights":
+            som.initialize_weights(data, mode="random")
+        else:
+            som.load_state_dict(self._prototypes(seed=3))
+        bmus = som.identify_bmus(data)
+        # compare distances, not indices: random init can duplicate prototypes (ties)
+        distances = torch.cdist(data, som.weights.view(-1, 3))
+        chosen = distances[torch.arange(len(data)), bmus[:, 0] * som.y + bmus[:, 1]]
+        torch.testing.assert_close(
+            chosen, distances.min(dim=1).values, rtol=1e-4, atol=1e-4
+        )
 
 
 class TestCollectSamples:

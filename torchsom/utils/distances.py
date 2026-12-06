@@ -184,3 +184,66 @@ PAIRWISE_DISTANCE_FUNCTIONS = {
     "manhattan": _pairwise_manhattan_distance,
     "chebyshev": _pairwise_chebyshev_distance,
 }
+
+
+class _FeatureScale:
+    """Per-feature weights ("mask" in the SOM Toolbox), applied by rescaling features before an unweighted distance.
+
+    ``euclidean`` uses sqrt(w), giving sum w_i (x_i - m_i)^2 under the root; ``manhattan`` and ``chebyshev`` use w.
+    Zero-weight features are dropped rather than multiplied by 0, so NaN/inf in ignored columns cannot reach the distance.
+    """
+
+    def __init__(self, distance_function: str, feature_weights: torch.Tensor) -> None:
+        """Initialize the scale.
+
+        Args:
+            distance_function (str): One of ``"euclidean"``, ``"manhattan"``, ``"chebyshev"``.
+            feature_weights (torch.Tensor): Validated non-negative weights [num_features].
+
+        Raises:
+            ValueError: If ``distance_function`` has no weighted version (``cosine``).
+        """
+        if distance_function == "euclidean":
+            scale = torch.sqrt(feature_weights)
+        elif distance_function in ("manhattan", "chebyshev"):
+            scale = feature_weights
+        else:
+            raise ValueError(
+                f"feature_weights are not supported with distance_function='{distance_function}'"
+            )
+        self.distance_function = distance_function
+        self.num_features = feature_weights.numel()
+        self.active = torch.nonzero(scale > 0).flatten()
+        self.scale = scale[self.active]
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Drop the zero-weight features of ``tensor`` (last dimension) and rescale the others.
+
+        Args:
+            tensor (torch.Tensor): Data [batch, num_features] or prototypes [..., num_features].
+
+        Returns:
+            torch.Tensor: Rescaled tensor with one feature per non-zero weight.
+
+        Raises:
+            ValueError: If the last dimension is not ``num_features`` (selecting columns would hide the mismatch).
+        """
+        if tensor.shape[-1] != self.num_features:
+            raise ValueError(
+                f"Expected {self.num_features} features (length of feature_weights), got {tensor.shape[-1]}"
+            )
+        dtype = torch.promote_types(tensor.dtype, self.scale.dtype)
+        selected = tensor.index_select(-1, self.active.to(tensor.device)).to(dtype)
+        return selected * self.scale.to(device=tensor.device, dtype=dtype)
+
+    def distance(self, data: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """Weighted distance between data and prototypes.
+
+        Args:
+            data (torch.Tensor): Input data [batch, num_features].
+            weights (torch.Tensor): Prototypes [x, y, num_features].
+
+        Returns:
+            torch.Tensor: Distances [batch, x, y].
+        """
+        return DISTANCE_FUNCTIONS[self.distance_function](self(data), self(weights))

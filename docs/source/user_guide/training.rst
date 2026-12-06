@@ -128,6 +128,9 @@ Key hyperparameters
    * - ``random_seed``
      - 42
      - Fix for reproducible runs.
+   * - ``feature_weights``
+     - ``None``
+     - Per-feature weights in the BMU search, see below.
 
 .. tip::
 
@@ -162,6 +165,42 @@ argument selects the implementation:
 
 For the default 25×15 grids, the PyTorch backend is already fast; FAISS pays off on
 large maps (e.g. 90×70) or high-dimensional data.
+
+
+Per-feature weights (mask)
+--------------------------
+
+``feature_weights`` gives each input feature a non-negative weight in the distance
+used to find the BMU, like the ``mask`` of the MATLAB SOM Toolbox. A weight of ``0``
+leaves a feature out of the BMU search:
+
+.. math::
+
+   d_w(\mathbf{x}, \mathbf{m}) = \sqrt{\textstyle\sum_i w_i (x_i - m_i)^2}
+   \quad\text{(euclidean)}, \qquad
+   \textstyle\sum_i w_i |x_i - m_i| \quad\text{(manhattan)}, \qquad
+   \max_i w_i |x_i - m_i| \quad\text{(chebyshev)}.
+
+.. code-block:: python
+
+   # ignore the last two columns (e.g. metadata kept for later analysis)
+   som = SOM(x=20, y=20, num_features=6, feature_weights=[1, 1, 1, 1, 0, 0])
+   som.initialize_weights(data=data, mode="random")
+   som.fit(data)
+
+   som.set_feature_weights([1, 0, 1, 1, 0, 0])  # e.g. after feature selection
+
+* **Weighted:** the BMU search (every backend), distances to neurons used by
+  ``collect_samples``, QE/TE and the U-matrix (``build_map("distance")``).
+* **Not weighted:** prototype updates, so a zero-weight feature is still learned and
+  shows in component planes (NaN in such a column still spreads to the prototypes).
+  ``cluster()`` is unweighted, and so is PCA initialization, hence ``mode="random"``
+  above when ignored columns have a large variance.
+* QE is computed with the weighted distance, so compare it only between runs with
+  the same weights.
+* Weighted ``cosine`` is not implemented and raises an error.
+* ``state_dict()`` stores the prototypes only: pass the same ``feature_weights``
+  when restoring a SOM from it.
 
 
 Monitoring convergence

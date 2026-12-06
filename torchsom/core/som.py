@@ -2,7 +2,7 @@
 
 import math
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -13,7 +13,7 @@ from tqdm import tqdm
 from torchsom.core.base_som import BaseSOM
 from torchsom.utils.clustering import cluster_data, extract_clustering_features
 from torchsom.utils.decay import DECAY_FUNCTIONS
-from torchsom.utils.distances import DISTANCE_FUNCTIONS
+from torchsom.utils.distances import DISTANCE_FUNCTIONS, _FeatureScale
 from torchsom.utils.grid import adjust_meshgrid_topology, create_mesh_grid
 from torchsom.utils.initialization import initialize_weights
 from torchsom.utils.maps import MAP_FUNCTIONS, validate_bmus_index_map
@@ -23,7 +23,11 @@ from torchsom.utils.metrics import (
     calculate_topographic_error,
 )
 from torchsom.utils.neighborhood import NEIGHBORHOOD_FUNCTIONS
-from torchsom.utils.search import create_search_strategy
+from torchsom.utils.search import (
+    BMUSearchStrategy,
+    _FeatureScaledSearch,
+    create_search_strategy,
+)
 from torchsom.utils.topology import get_all_neighbors_up_to_order
 
 
@@ -54,6 +58,7 @@ class SOM(BaseSOM):
         search_backend: str = "auto",
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         random_seed: int = 42,
+        feature_weights: torch.Tensor | Sequence[float] | None = None,
     ):
         """Initialize the SOM.
 
@@ -76,6 +81,9 @@ class SOM(BaseSOM):
             search_backend (str, optional): BMU search backend. ``"auto"`` uses FAISS when available, ``"torch"`` forces PyTorch brute-force, ``"faiss"`` forces FAISS. Defaults to "auto".
             device (str, optional): Allocate tensors on CPU or GPU. Defaults to "cuda" if available, else "cpu".
             random_seed (int, optional): Ensure reproducibility. Defaults to 42.
+            feature_weights (torch.Tensor | Sequence[float] | None, optional): Non-negative per-feature weights
+                (SOM Toolbox "mask") used to find the BMU and in distances, not in prototype updates; see
+                :meth:`set_feature_weights`. Defaults to None (unweighted).
 
         Raises:
             ValueError: Ensure valid topology
@@ -119,12 +127,16 @@ class SOM(BaseSOM):
         )
         self.lr_decay_fn = DECAY_FUNCTIONS[lr_decay_function]
         self.sigma_decay_fn = DECAY_FUNCTIONS[sigma_decay_function]
-        self._search_strategy = create_search_strategy(
+        self._base_distance_fn = self.distance_fn
+        self._base_search_strategy = create_search_strategy(
             backend=search_backend,
             distance_fn=self.distance_fn,
             distance_fn_name=distance_function,
             n_neurons=x * y,
             device=device,
+        )
+        self._feature_weights, self.distance_fn, self._search_strategy = (
+            self._prepare_feature_weights(feature_weights)
         )
 
         x_meshgrid, y_meshgrid = create_mesh_grid(x, y, device)
@@ -269,6 +281,69 @@ class SOM(BaseSOM):
         self.weights.data += updates
         self._search_strategy.rebuild_index(self.weights)
 
+    @property
+    def feature_weights(self) -> torch.Tensor | None:
+        """Per-feature weights in use (a copy), or ``None``; change them with :meth:`set_feature_weights`."""
+        return None if self._feature_weights is None else self._feature_weights.clone()
+
+    def _prepare_feature_weights(
+        self,
+        feature_weights: torch.Tensor | Sequence[float] | None,
+    ) -> tuple[
+        torch.Tensor | None,
+        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        BMUSearchStrategy,
+    ]:
+        """Validate ``feature_weights`` and return (weights, distance_fn, search_strategy) without changing state."""
+        if feature_weights is None:
+            return None, self._base_distance_fn, self._base_search_strategy
+        weights = (
+            torch.as_tensor(feature_weights, dtype=torch.float32, device=self.device)
+            .detach()
+            .clone()
+        )
+        if weights.shape != (self.num_features,):
+            raise ValueError(
+                f"feature_weights must have shape ({self.num_features},), got {tuple(weights.shape)}"
+            )
+        if (
+            not torch.isfinite(weights).all()
+            or (weights < 0).any()
+            or not (weights > 0).any()
+        ):
+            raise ValueError(
+                "feature_weights must be finite, non-negative and not all zero"
+            )
+        scale = _FeatureScale(self.distance_fn_name, weights)  # raises for cosine
+        return (
+            weights,
+            scale.distance,
+            _FeatureScaledSearch(self._base_search_strategy, scale),
+        )
+
+    def set_feature_weights(
+        self,
+        feature_weights: torch.Tensor | Sequence[float] | None,
+    ) -> None:
+        """Change the per-feature weights, e.g. after a feature-selection step.
+
+        Prototypes are not modified. Maps built earlier (e.g. ``build_map("bmus_data")``) should be rebuilt.
+
+        Args:
+            feature_weights (torch.Tensor | Sequence[float] | None): Weights of length ``num_features``, or ``None``
+                for the unweighted behaviour.
+
+        Raises:
+            ValueError: If the weights are invalid or the distance function is ``cosine``; the SOM is left unchanged.
+        """
+        weights, distance_fn, strategy = self._prepare_feature_weights(feature_weights)
+        strategy.rebuild_index(self.weights)
+        self._feature_weights, self.distance_fn, self._search_strategy = (
+            weights,
+            distance_fn,
+            strategy,
+        )
+
     def _calculate_distances_to_neurons(
         self,
         data: torch.Tensor,
@@ -395,6 +470,16 @@ class SOM(BaseSOM):
             device=self.device,
         )
         self.weights.data = new_weights
+        self._search_strategy.rebuild_index(self.weights)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        """Load the prototypes as :class:`torch.nn.Module` does, then rebuild the BMU search index.
+
+        Hooked here rather than in ``load_state_dict`` so the index is also rebuilt when the SOM is loaded as a
+        submodule, and when ``load_state_dict`` raises after the prototypes were copied (e.g. unexpected keys).
+        """
+        super()._load_from_state_dict(*args, **kwargs)
+        self._search_strategy.rebuild_index(self.weights)
 
     def fit(
         self,

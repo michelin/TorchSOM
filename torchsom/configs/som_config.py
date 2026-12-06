@@ -1,9 +1,9 @@
 """Configuration for SOM parameters using pydantic for validation."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 import torch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class SOMConfig(BaseModel):
@@ -55,6 +55,15 @@ class SOMConfig(BaseModel):
         "distance metric is compatible, otherwise falls back to PyTorch.",
     )
 
+    # Per-feature weights (mask)
+    feature_weights: list[Annotated[float, Field(ge=0, allow_inf_nan=False)]] | None = (
+        Field(
+            None,
+            description="Non-negative per-feature weights used to find the BMU (SOM Toolbox 'mask'). "
+            "None keeps the unweighted behaviour. Not supported with the cosine distance.",
+        )
+    )
+
     # Other parameters
     neighborhood_order: int = Field(
         1, description="Neighborhood order for distance calculations", ge=1
@@ -64,3 +73,17 @@ class SOMConfig(BaseModel):
         description="Device for tensor computations",
     )
     random_seed: int = Field(42, description="Random seed for reproducibility")
+
+    @model_validator(mode="after")
+    def _check_feature_weights(self) -> "SOMConfig":
+        """Reject all-zero feature_weights and feature_weights with the cosine distance."""
+        if self.feature_weights is not None:
+            if not any(w > 0 for w in self.feature_weights):
+                raise ValueError(
+                    "feature_weights must contain at least one positive weight"
+                )
+            if self.distance_function == "cosine":
+                raise ValueError(
+                    "feature_weights are not supported with distance_function='cosine'"
+                )
+        return self

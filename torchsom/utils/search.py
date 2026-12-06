@@ -15,6 +15,8 @@ from typing import Literal
 
 import torch
 
+from torchsom.utils.distances import _FeatureScale
+
 try:
     import faiss
 
@@ -226,6 +228,38 @@ class FAISSSearch(BMUSearchStrategy):
             distances = torch.clamp(distances, min=0.0)
 
         return distances, indices
+
+
+class _FeatureScaledSearch(BMUSearchStrategy):
+    """Search with per-feature weights by rescaling data and prototypes for any backend (internal helper of ``SOM``).
+
+    Distances are returned in the inner backend's units (e.g. squared L2 for FAISS), on the rescaled vectors.
+    """
+
+    def __init__(self, inner: BMUSearchStrategy, feature_scale: _FeatureScale) -> None:
+        """Initialize the wrapper.
+
+        Args:
+            inner (BMUSearchStrategy): The strategy to delegate to.
+            feature_scale (_FeatureScale): The per-feature scale to apply.
+        """
+        self.inner = inner
+        self.feature_scale = feature_scale
+
+    def search(
+        self,
+        data: torch.Tensor,
+        weights: torch.Tensor,
+        k: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Search on rescaled data and prototypes (see :meth:`BMUSearchStrategy.search`)."""
+        return self.inner.search(
+            self.feature_scale(data), self.feature_scale(weights), k=k
+        )
+
+    def rebuild_index(self, weights: torch.Tensor) -> None:
+        """Rebuild the inner index on rescaled prototypes."""
+        self.inner.rebuild_index(self.feature_scale(weights))
 
 
 def create_search_strategy(
