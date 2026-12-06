@@ -64,6 +64,16 @@ def test_som_config_repr_contains_key_fields() -> None:
         {"x": 5, "y": 5, "lr_decay_function": "linear"},  # invalid enum
         {"x": 5, "y": 5, "sigma_decay_function": "linear"},  # invalid enum
         {"x": 5, "y": 5, "initialization_mode": "kmeans"},  # invalid enum
+        {"x": 5, "y": 5, "feature_weights": [1.0, -1.0]},  # negative weight
+        {"x": 5, "y": 5, "feature_weights": [1.0, float("nan")]},  # not finite
+        {"x": 5, "y": 5, "feature_weights": [0.0, 0.0]},  # all zero
+        {"x": 5, "y": 5, "feature_weights": []},  # empty
+        {
+            "x": 5,
+            "y": 5,
+            "distance_function": "cosine",
+            "feature_weights": [1.0, 1.0],
+        },  # cosine + weights
     ],
 )
 def test_som_config_validation_errors(
@@ -72,3 +82,13 @@ def test_som_config_validation_errors(
     """Invalid values should raise pydantic ValidationError."""
     with pytest.raises(ValidationError):
         SOMConfig(**bad_kwargs)
+
+
+def test_som_config_feature_weights() -> None:
+    """feature_weights defaults to None and accepts valid weights."""
+    assert SOMConfig(x=3, y=3).feature_weights is None
+    assert SOMConfig(x=3, y=3, feature_weights=[1.0, 0.0, 0.5]).feature_weights == [
+        1.0,
+        0.0,
+        0.5,
+    ]

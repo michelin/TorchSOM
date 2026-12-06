@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from torchsom.utils.distances import PAIRWISE_DISTANCE_FUNCTIONS
+from torchsom.utils.distances import PAIRWISE_DISTANCE_FUNCTIONS, _FeatureScale
 from torchsom.utils.topology import get_all_neighbors_up_to_order
 
 if TYPE_CHECKING:
@@ -146,6 +146,10 @@ def build_distance_map(
         )
     device = som_instance.device
     weights_flat = som_instance.weights.view(-1, som_instance.num_features)
+    feature_weights = getattr(som_instance, "feature_weights", None)
+    if feature_weights is not None:
+        # same mask as the BMU search, as in the SOM Toolbox (som_umat); raises for cosine
+        weights_flat = _FeatureScale(distance_metric, feature_weights)(weights_flat)
     grid_i, grid_j = torch.meshgrid(
         torch.arange(som_instance.x, device=device),
         torch.arange(som_instance.y, device=device),
